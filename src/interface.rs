@@ -1,11 +1,8 @@
 use crate::ffi::vmnet;
 use crate::ffi::vmnet::{vmnet_copy_shared_interface_list, Events, InterfaceRef, Status};
-use crate::ffi::xpc::{
-    xpc_array_get_count, xpc_array_get_string, xpc_array_get_value, xpc_release, Dictionary,
-    XpcData, XpcObjectT,
-};
 use crate::mode::Mode;
 use crate::parameters::{Parameter, ParameterKind, Parameters};
+use crate::xpc_data::XpcData;
 use crate::Error;
 use crate::Result;
 
@@ -20,10 +17,13 @@ use crate::port_forwarding::{AddressFamily, Protocol, Rule};
 #[cfg(test)]
 use serial_test::serial;
 use std::cmp::min;
-use std::collections::HashMap;
-use std::ffi::{c_void, CStr};
+use std::ffi::c_void;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::{ptr, sync};
+use xpc::message::{Array, Dictionary, ValueRef};
+use xpc::object::Object;
+use xpc::rc::Retained;
+use xpc::sys::xpc_object_t;
 
 const EVENT_QUEUE_NAME: &str = "vmnet.events";
 
@@ -103,37 +103,31 @@ impl Interface {
 
     fn start(
         parameters: Vec<Parameter>,
-        start: impl FnOnce(XpcObjectT, &DispatchQueue, *mut c_void) -> InterfaceRef,
+        start: impl FnOnce(&Dictionary, &DispatchQueue, *mut c_void) -> InterfaceRef,
     ) -> Result<Interface> {
         let queue = DispatchQueue::global_queue(GlobalQueueIdentifier::Priority(
             DispatchQueueGlobalPriority::Default,
         ));
         let event_queue = DispatchQueue::new(EVENT_QUEUE_NAME, None);
-        let interface_settings: HashMap<String, XpcData> = parameters
+        let interface_settings = parameters
             .into_iter()
-            .map(|x| (ParameterKind::from(&x).vmnet_key(), XpcData::from(x)))
-            .collect();
-        let interface_settings = Dictionary::from(interface_settings);
+            .fold(Dictionary::builder(), |settings, x| {
+                let key = ParameterKind::from(&x).vmnet_key();
+                XpcData::from(x).insert_into(settings, &key)
+            })
+            .build();
 
         let (tx, rx) = sync::mpsc::sync_channel(1);
         let block = RcBlock::new(
-            move |status: vmnet::VmnetReturnT, interface_desc: XpcObjectT| {
-                // A start callback may supply a null dictionary on failure
-                let parameters = if interface_desc.is_null() {
-                    let empty = Dictionary::new();
-                    Parameters::from_xpc(unsafe { empty.to_xpc() })
-                } else {
-                    Parameters::from_xpc(interface_desc)
-                };
+            move |status: vmnet::VmnetReturnT, interface_desc: xpc_object_t| {
+                // SAFETY: A start callback may supply a null dictionary on failure. Otherwise vmnet
+                // builds one for this call from strings, numbers and UUIDs, and never changes it
+                let parameters = unsafe { Parameters::from_xpc(interface_desc) };
 
                 tx.send((status, parameters)).unwrap();
             },
         );
-        let interface = start(
-            unsafe { interface_settings.to_xpc() },
-            &queue,
-            RcBlock::as_ptr(&block).cast(),
-        );
+        let interface = start(&interface_settings, &queue, RcBlock::as_ptr(&block).cast());
         if interface.is_null() {
             return Err(Error::VmnetStartInterfaceFailed);
         }
@@ -171,8 +165,11 @@ impl Interface {
             return Err(Error::InterfaceFinalized);
         }
 
-        let block = RcBlock::new(move |events: vmnet::InterfaceEventT, xdict: XpcObjectT| {
-            let params = Parameters::from_xpc(xdict);
+        let block = RcBlock::new(move |events: vmnet::InterfaceEventT, xdict: xpc_object_t| {
+            // SAFETY: vmnet supplies a live dictionary of numbers. It reuses that dictionary for
+            // the interface's next event, but sets it on the serial event queue, so it can't change
+            // before `cb` returns, and `cb` only borrows `params`
+            let params = unsafe { Parameters::from_xpc(xdict) };
             cb(Events::from_bits_truncate(events), &params);
         });
 
@@ -379,7 +376,7 @@ impl Interface {
         }
 
         let (tx, rx) = sync::mpsc::sync_channel(1);
-        let block = RcBlock::new(move |xpc_object: XpcObjectT| {
+        let block = RcBlock::new(move |xpc_object: xpc_object_t| {
             let mut result = Vec::new();
 
             if xpc_object.is_null() {
@@ -388,9 +385,12 @@ impl Interface {
                 return;
             }
 
-            for i in 0..unsafe { xpc_array_get_count(xpc_object) } {
-                let rule = unsafe { xpc_array_get_value(xpc_object, i) };
+            // SAFETY: vmnet supplies a live array, which isn't used outside of this callback
+            let rules = unsafe { Object::from_ptr(xpc_object) }
+                .downcast_ref::<Array>()
+                .expect("vmnet port forwarding rules should be an array");
 
+            for rule in rules {
                 let mut protocol: u8 = 0;
                 let mut external_port: u16 = 0;
                 let mut internal_address: Vec<u8> = match address_family {
@@ -401,7 +401,7 @@ impl Interface {
 
                 let status = unsafe {
                     vmnet::vmnet_ip_port_forwarding_rule_get_details(
-                        rule,
+                        rule.as_object(),
                         &mut protocol,
                         &mut external_port,
                         address_family.into(),
@@ -522,22 +522,21 @@ impl Drop for Interface {
 ///
 /// See [official Apple's documentation](https://developer.apple.com/documentation/vmnet/3152677-vmnet_copy_shared_interface_list) for more details.
 pub fn shared_interface_list() -> Vec<String> {
-    let mut result: Vec<String> = Vec::new();
-
     let shared_interface_list = unsafe { vmnet_copy_shared_interface_list() };
-    let shared_interface_count = unsafe { xpc_array_get_count(shared_interface_list) };
-
-    for i in 0..shared_interface_count {
-        let c_string_ptr = unsafe { xpc_array_get_string(shared_interface_list, i) };
-        let string_value = unsafe { CStr::from_ptr(c_string_ptr) }
-            .to_string_lossy()
-            .to_string();
-        result.push(string_value);
+    if shared_interface_list.is_null() {
+        return Vec::new();
     }
 
-    unsafe { xpc_release(shared_interface_list) };
+    // SAFETY: A non-null list is an array of strings that the caller owns
+    let shared_interface_list = unsafe { Retained::<Array>::from_raw(shared_interface_list) };
 
-    result
+    shared_interface_list
+        .iter()
+        .filter_map(|name| match name {
+            ValueRef::String(name) => Some(name.to_string()),
+            _ => None,
+        })
+        .collect()
 }
 
 #[cfg(test)]

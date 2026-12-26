@@ -28,3 +28,5 @@ pub use interface::{Interface, Options};
 
 mod batch;
 pub use batch::Batch;
+
+mod xpc_data;

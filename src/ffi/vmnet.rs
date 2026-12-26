@@ -1,11 +1,13 @@
 use crate::error;
-use crate::ffi::xpc::XpcObjectT;
 use bitflags::bitflags;
 use dispatch2::DispatchQueue;
 use libc::{in6_addr, in_addr, iovec, size_t};
 use num_enum::{IntoPrimitive, TryFromPrimitive};
 use std::ffi::c_void;
 use std::os::raw::{c_char, c_int};
+use xpc::message::Dictionary;
+use xpc::object::Object;
+use xpc::sys::xpc_object_t;
 
 pub type NetworkConfigurationRef = *mut c_void;
 pub type NetworkRef = *mut c_void;
@@ -94,13 +96,13 @@ extern "C" {
 
     // Interface functions
     pub fn vmnet_start_interface(
-        interface_desc: XpcObjectT,
+        interface_desc: &Dictionary,
         queue: &DispatchQueue,
         handler: *mut c_void,
     ) -> InterfaceRef;
     pub fn vmnet_interface_start_with_network(
         network: NetworkRef,
-        interface_desc: XpcObjectT,
+        interface_desc: &Dictionary,
         queue: &DispatchQueue,
         start_block: *mut c_void,
     ) -> InterfaceRef;
@@ -142,7 +144,7 @@ extern "C" {
         handler: *mut c_void,
     ) -> VmnetReturnT;
     pub fn vmnet_ip_port_forwarding_rule_get_details(
-        rule: XpcObjectT,
+        rule: &Object,
         protocol: *mut u8,
         external_port: *mut u16,
         address_family: u8,
@@ -158,7 +160,7 @@ extern "C" {
     ) -> VmnetReturnT;
 
     // Utility functions
-    pub fn vmnet_copy_shared_interface_list() -> XpcObjectT;
+    pub fn vmnet_copy_shared_interface_list() -> xpc_object_t;
 
     // Mode selector
     pub static vmnet_operation_mode_key: *const c_char;
