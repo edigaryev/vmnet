@@ -24,7 +24,6 @@ smoltcp = "0.14.0"
 libc = "0.2.126"
 block2 = "0.6.2"
 dispatch2 = { version = "0.3.1", default-features = false, features = ["alloc"] }
-objc2 = "0.6.4"
 objc2-core-foundation = { version = "0.3.2", default-features = false }
 uuid = { version = "1.1.1", features = ["v4"] }
 hexdump = "0.1.1"
@@ -35,3 +34,4 @@ thiserror = "2.0.17"
 enum-iterator = "2.3.0"
 vmnet-derive = { version = "0.10.0", path = "./vmnet-derive" }
 serial_test = "4.0.1"
+xpc = { version = "0.2.0", default-features = false }
